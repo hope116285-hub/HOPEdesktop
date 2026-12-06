@@ -1,0 +1,14 @@
+dist/
+release_kit/
+promo_studio/
+promo_out/
+demo_release/
+analytics/local_traffic_log.csv
+*.exe
+*.log
+*.tmp
+*.user
+*.suo
+.vs/
+AUTHOR_GUIDE.md
+tools/Generate-ProKey.ps1

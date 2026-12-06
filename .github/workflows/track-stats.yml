@@ -1,0 +1,138 @@
+name: Track GitHub Stats & Downloads
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: write
+
+jobs:
+  collect-metrics:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Collect release downloads and traffic metrics
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = "application/vnd.github+json"
+            "User-Agent"  = "HOPEdesktop-Stats-Bot"
+          }
+
+          $repoInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:REPO" -Headers $headers
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:REPO/releases?per_page=50" -Headers $headers
+
+          $totalDl = 0L
+          $tagTotals = @{}
+          $assetRows = New-Object System.Collections.Generic.List[string]
+
+          foreach ($rel in ($releases | Sort-Object created_at -Descending)) {
+            $relDl = 0L
+            foreach ($asset in $rel.assets) {
+              $relDl += [int64]$asset.download_count
+              $sizeMb = [Math]::Round(([double]$asset.size / 1MB), 2)
+              $assetRows.Add("| $($rel.tag_name) | ``$($asset.name)`` | $sizeMb MB | **$($asset.download_count)** |")
+            }
+            $totalDl += $relDl
+            $tagTotals[$rel.tag_name] = $relDl
+          }
+
+          $views14 = "N/A"
+          $uv14 = "N/A"
+          $clones14 = "N/A"
+          $uc14 = "N/A"
+          $trafficNote = "提示：配置拥有 ``repo`` 权限的 ``TRAFFIC_TOKEN`` Secret 后可在此自动记录 14 天 PV/UV 与 Clone 趋势；也可在本地直接运行 ``.\tools\Track-GitHubStats.ps1`` 实时查看。"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:TRAFFIC_TOKEN)) {
+            try {
+              $tHeaders = @{
+                Authorization = "Bearer $env:TRAFFIC_TOKEN"
+                Accept        = "application/vnd.github+json"
+                "User-Agent"  = "HOPEdesktop-Stats-Bot"
+              }
+              $views = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:REPO/traffic/views" -Headers $tHeaders
+              $clones = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:REPO/traffic/clones" -Headers $tHeaders
+              $views14 = [string]$views.count
+              $uv14 = [string]$views.uniques
+              $clones14 = [string]$clones.count
+              $uc14 = [string]$clones.uniques
+              $trafficNote = "已启用 ``TRAFFIC_TOKEN``：自动同步近 14 天 GitHub Traffic PV/UV 与 Clone 数据。"
+            } catch {
+              $trafficNote = "TRAFFIC_TOKEN 请求失败: $($_.Exception.Message)"
+            }
+          }
+
+          $utcNow = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $csvPath = "analytics/stats_history.csv"
+          if (-not (Test-Path "analytics")) { New-Item -ItemType Directory -Path "analytics" | Out-Null }
+          if (-not (Test-Path $csvPath)) {
+            "timestamp_utc,stars,forks,watchers,open_issues,total_downloads,v3_0_0_dl,v2_5_1_dl,v2_5_0_dl,views_14d,unique_visitors_14d,clones_14d,unique_cloners_14d" | Set-Content -Path $csvPath -Encoding UTF8
+          }
+
+          $v300 = if ($tagTotals.ContainsKey("v3.0.0")) { $tagTotals["v3.0.0"] } else { 0 }
+          $v251 = if ($tagTotals.ContainsKey("v2.5.1")) { $tagTotals["v2.5.1"] } else { 0 }
+          $v250 = if ($tagTotals.ContainsKey("v2.5.0")) { $tagTotals["v2.5.0"] } else { 0 }
+
+          $newRow = "$utcNow,$($repoInfo.stargazers_count),$($repoInfo.forks_count),$($repoInfo.subscribers_count),$($repoInfo.open_issues_count),$totalDl,$v300,$v251,$v250,$views14,$uv14,$clones14,$uc14"
+          Add-Content -Path $csvPath -Value $newRow -Encoding UTF8
+
+          $recentHistory = Get-Content $csvPath | Select-Object -Skip 1 | Select-Object -Last 20
+          [array]::Reverse($recentHistory)
+          $historyRows = foreach ($line in $recentHistory) {
+            $cols = $line -split ','
+            if ($cols.Count -ge 13) {
+              "| $($cols[0]) | $($cols[1]) | $($cols[2]) | $($cols[5]) | $($cols[6]) | $($cols[7]) | $($cols[8]) | $($cols[9]) / $($cols[10]) |"
+            }
+          }
+
+          $report = @"
+          # HOPEdesktop 实时揽客与下载数据报表
+
+          > 最后更新 (UTC): ``$utcNow`` · 数据源: GitHub Releases & Repository API
+
+          ## 核心总览
+
+          | 指标 | 当前数值 | 说明 |
+          | :--- | :--- | :--- |
+          | **总下载量 (All Releases)** | **$totalDl** | 所有公开版本压缩包与单文件下载合计 |
+          | **Stars / Forks** | **$($repoInfo.stargazers_count)** / **$($repoInfo.forks_count)** | 仓库收藏与派生数 |
+          | **近 14 天访问量 (PV / UV)** | **$views14** / **$uv14** | $trafficNote |
+          | **近 14 天克隆 (Clones / Uniques)** | **$clones14** / **$uc14** | 仓库 Git Clone 统计 |
+
+          ## 各版本与单文件下载明细
+
+          | 版本 Tag | 发布资产文件名 | 文件大小 | 下载次数 |
+          | :--- | :--- | :--- | :--- |
+          $($assetRows -join "`n")
+
+          ## 历史采样趋势（最近 20 条）
+
+          | 时间 (UTC) | Stars | Forks | 总下载 | v3.0.0 | v2.5.1 | v2.5.0 | 14天 PV / UV |
+          | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+          $($historyRows -join "`n")
+          "@
+          Set-Content -Path "analytics/DOWNLOAD_REPORT.md" -Value $report -Encoding UTF8
+
+      - name: Commit updated metrics
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add analytics/stats_history.csv analytics/DOWNLOAD_REPORT.md
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(analytics): update release download and traffic stats"
+            git push
+          else
+            echo "No analytics diff to commit."
+          fi
